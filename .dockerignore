@@ -6,5 +6,6 @@
 .vscode
 .claude
 **/target
+kb-deps
 **/*.iml
 **/*.log

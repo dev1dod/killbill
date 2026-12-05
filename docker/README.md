@@ -1,37 +1,76 @@
 # Kill Bill Docker image
 
-The `docker-image` GitHub Actions workflow (`.github/workflows/docker-image.yml`) builds the
-Kill Bill server (`profiles/killbill`) from this repository and pushes it to GitHub Container
-Registry.
+The `docker-image` GitHub Actions workflow (`.github/workflows/docker-image.yml`) builds a
+Kill Bill **release** (`profiles/killbill`) and pushes it to GitHub Container Registry.
+
+The Kill Bill code comes from the official release tag (`killbill-X.Y.Z`) in
+`github.com/killbill/killbill`, not from this repository's `master`. This repository only
+provides the pipeline: the workflow checks out the release tag and copies `docker/` into it.
+By default it builds the latest release.
 
 | Image | Contents |
 |---|---|
 | `ghcr.io/<owner>/killbill` | Tomcat 11 on Java 21 running the Kill Bill WAR |
 | `ghcr.io/<owner>/killbill-db` | MariaDB 10.11 with the Kill Bill and Kaui schemas preloaded. For development and CI only. |
 
+Tags: `:X.Y.Z` for the release, plus `:latest` when it is the newest release.
+
 ## When the workflow runs
 
 | Event | Result |
 |---|---|
-| Push to `master` | Builds, tests, and pushes `:master` and `:sha-<short>` |
-| Tag `killbill-X.Y.Z` | Builds, tests, and pushes `:X.Y.Z` and `:latest` |
-| Pull request | Builds and tests only. Nothing is pushed. |
-| Manual run (Actions tab) | Same as a push for the selected branch |
+| Daily schedule | If a new Kill Bill release is out and not published yet, builds, tests, and pushes it |
+| Manual run (Actions tab > docker-image > Run workflow) | Builds, tests, and pushes the version you enter, or the latest release if empty. Skips a version that is already published unless you tick **force**. |
+| Push to `master` | Rebuilds and pushes the latest release, because the pipeline changed |
+| Pull request | Builds and tests the latest release. Nothing is pushed. |
 
 Each run starts the image against the `killbill-db` image and waits for
 `/1.0/healthcheck` to answer before pushing anything.
 
-## Maven dependencies
+The Dockerfile targets Tomcat 11 and Jakarta EE, so it supports Kill Bill 0.25 and later.
+Kill Bill 0.24 and earlier use `javax` and need Tomcat 9, so they will not start with it.
 
-Recent Kill Bill dependencies, including the parent POM `killbill-oss-parent`, are published
-only to Kill Bill's authenticated Cloudsmith repositories, not to Maven Central. To build such a
-version, add these repository secrets (Settings > Secrets and variables > Actions):
+## Kill Bill libraries
+
+Since Kill Bill 0.25.5, the parent POM `killbill-oss-parent` and the Kill Bill libraries it pins
+(`killbill-api`, `killbill-plugin-api`, `killbill-commons`, `killbill-platform`,
+`killbill-base-plugin`, `killbill-client-java`) are published only to Kill Bill's private
+Cloudsmith repositories, not to Maven Central. Third-party libraries still come from Maven Central.
+The workflow gets the Kill Bill libraries in one of two ways.
+
+**Built from source (default, no credentials).** `docker/build-kb-deps.sh`:
+
+1. reads the `killbill-oss-parent` version from `pom.xml`, and the library versions it pins;
+2. skips any library that Maven Central already has;
+3. clones each other library from `github.com/killbill` at its release tag, and checks the tag's
+   commit against `docker/kb-deps.lock`, so a moved tag fails the build;
+4. points each library's parent POM at the same `killbill-oss-parent` version, so every library
+   compiles against the versions Kill Bill itself uses;
+5. builds them in dependency order. `killbill-platform` is built in two passes around
+   `killbill-base-plugin`, because the two depend on each other.
+
+The result is stored in the GitHub Actions cache, keyed by the versions. The first run for a set
+of versions takes much longer; later runs restore the cache in seconds.
+
+When you sync this fork and the parent version changes, the script picks up the new versions
+automatically. Add the new tags to `docker/kb-deps.lock`: the build log prints the lines to add.
+The build fails if the parent pins a `-SNAPSHOT` version, because there is no tag to build.
+
+Limitations: the libraries' own tests are skipped, and the result is not byte-for-byte identical
+to Kill Bill's binaries. Plugins and Kaui are not built.
+
+**From Cloudsmith (if you have access).** Add these repository secrets (Settings > Secrets and
+variables > Actions) and the workflow downloads Kill Bill's binaries instead of building them:
 
 - `CLOUDSMITH_CENTRAL_PASSWORD`
 - `CLOUDSMITH_KILLBILL_MAVEN_REPO_PASSWORD`
 
-Without them, the workflow uses Maven Central only, which works for versions whose
-dependencies are all published there.
+To build the image yourself without Cloudsmith:
+
+```
+docker/build-kb-deps.sh build      # needs Java 21, Maven 3.10+, git, curl
+docker build -f docker/Dockerfile --build-context kbdeps=./kb-deps -t killbill .
+```
 
 ## Configuration
 
@@ -47,8 +86,8 @@ Plugins are loaded from `/var/lib/killbill/bundles`. Mount a volume there to kee
 ## Running locally
 
 ```
-KILLBILL_IMAGE=ghcr.io/<owner>/killbill:master \
-KILLBILL_DB_IMAGE=ghcr.io/<owner>/killbill-db:master \
+KILLBILL_IMAGE=ghcr.io/<owner>/killbill:0.25.7 \
+KILLBILL_DB_IMAGE=ghcr.io/<owner>/killbill-db:0.25.7 \
 docker compose -f docker/docker-compose.yml up
 ```
 

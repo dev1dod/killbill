@@ -1,28 +1,47 @@
 name: docker-image
 
-# Builds the Kill Bill server image from this repository, checks that it starts
-# against a real database, and pushes it to GitHub Container Registry (ghcr.io).
+# Builds a Kill Bill release (by default, the latest one) from the official source at
+# github.com/killbill/killbill, checks that it starts against a real database, and pushes
+# it to GitHub Container Registry (ghcr.io). This repository only holds the pipeline
+# (docker/ and this workflow); the Kill Bill code comes from the release tag.
 #
 # Images:
 #   ghcr.io/<owner>/killbill      Kill Bill server (Tomcat 11, Java 21)
 #   ghcr.io/<owner>/killbill-db   MariaDB with the schema preloaded (dev/test only)
 #
-# Tags:
-#   push to master          -> :master, :sha-<short>
-#   tag killbill-X.Y.Z      -> :X.Y.Z, :latest
-#   pull request            -> built and tested, never pushed
+# Tags: :X.Y.Z for the release, plus :latest when it is the newest release.
 #
-# Optional secrets, needed only when dependencies are not on Maven Central:
-#   CLOUDSMITH_CENTRAL_PASSWORD, CLOUDSMITH_KILLBILL_MAVEN_REPO_PASSWORD
+# When it runs:
+#   daily schedule     builds and pushes a new upstream release, if not already published
+#   manual run         builds and pushes the given version (default: latest release);
+#                      skips a version that is already published unless "force" is set
+#   push to master     rebuilds and pushes the latest release (the pipeline changed)
+#   pull request       builds and tests the latest release, pushes nothing
+#
+# Kill Bill libraries (killbill-api, -commons, -platform, ...): recent versions are not
+# on Maven Central. They come from one of two places:
+#   - Kill Bill's Cloudsmith repositories, when both of these secrets are set:
+#       CLOUDSMITH_CENTRAL_PASSWORD, CLOUDSMITH_KILLBILL_MAVEN_REPO_PASSWORD
+#   - otherwise, built from their public GitHub source by docker/build-kb-deps.sh.
+#     The result is cached, so only the first build for a set of versions is slow.
 
 on:
   push:
     branches:
       - master
-    tags:
-      - 'killbill-*'
   pull_request:
+  schedule:
+    - cron: '17 4 * * *'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Kill Bill release to build, e.g. 0.25.7 (empty = latest release)'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild and push even if this version is already published'
+        type: boolean
+        default: false
 
 concurrency:
   group: docker-image-${{ github.ref }}
@@ -30,30 +49,118 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
+  # Where the Kill Bill release source comes from
+  KILLBILL_SOURCE: killbill/killbill
+  # Same Maven version as Kill Bill's own CI
+  MAVEN_VERSION: '3.10.0'
 
 jobs:
-  image:
+  release:
+    name: Choose the release
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      is_latest: ${{ steps.release.outputs.is_latest }}
+      build: ${{ steps.decide.outputs.build }}
+      push: ${{ steps.decide.outputs.push }}
+      killbill_image: ${{ steps.release.outputs.killbill_image }}
+      db_image: ${{ steps.release.outputs.db_image }}
+    steps:
+      - name: Find the release to build
+        id: release
+        env:
+          REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
+        run: |
+          tags="$(git ls-remote --tags --refs "https://github.com/${KILLBILL_SOURCE}.git" 'killbill-*' \
+                  | sed 's|.*refs/tags/killbill-||' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V)"
+          latest="$(echo "$tags" | tail -n1)"
+          [ -n "$latest" ] || { echo "No release tags found in ${KILLBILL_SOURCE}"; exit 1; }
+
+          version="${REQUESTED#killbill-}"
+          version="${version:-$latest}"
+          if ! echo "$tags" | grep -qx "$version"; then
+            echo "Release killbill-${version} not found in ${KILLBILL_SOURCE}. Latest is ${latest}."
+            exit 1
+          fi
+
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "is_latest=$([ "$version" = "$latest" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "killbill_image=${REGISTRY}/${owner}/killbill" >> "$GITHUB_OUTPUT"
+          echo "db_image=${REGISTRY}/${owner}/killbill-db" >> "$GITHUB_OUTPUT"
+          echo "Release: killbill-${version} (latest: ${latest})"
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide whether to build and push
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force || false }}
+          IMAGE: ${{ steps.release.outputs.killbill_image }}:${{ steps.release.outputs.version }}
+        run: |
+          build=true
+          push=true
+          case "$EVENT" in
+            pull_request)
+              push=false ;;
+            schedule|workflow_dispatch)
+              if [ "$FORCE" != "true" ] && docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
+                echo "$IMAGE is already published: nothing to do."
+                build=false
+              fi ;;
+          esac
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "push=$push" >> "$GITHUB_OUTPUT"
+          echo "build=$build push=$push"
+
+  image:
+    name: Build, test and push
+    needs: release
+    if: needs.release.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      # The release source is checked out here, with this repository's docker/ copied in
+      SRC: kb-src
     steps:
-      - name: Checkout
+      - name: Checkout the pipeline
         uses: actions/checkout@v6
         with:
           persist-credentials: false
 
-      - name: Set image names
-        id: names
-        run: |
-          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          echo "killbill=${REGISTRY}/${owner}/killbill" >> "$GITHUB_OUTPUT"
-          echo "db=${REGISTRY}/${owner}/killbill-db" >> "$GITHUB_OUTPUT"
+      - name: Checkout Kill Bill ${{ needs.release.outputs.version }}
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.KILLBILL_SOURCE }}
+          ref: refs/tags/killbill-${{ needs.release.outputs.version }}
+          path: kb-src
+          persist-credentials: false
 
-      - name: Create Maven settings for Cloudsmith (if secrets are set)
+      - name: Add the Docker files to the release source
+        run: |
+          rm -rf "$SRC/docker"
+          cp -r docker "$SRC/docker"
+          cp .dockerignore "$SRC/.dockerignore"
+          echo "Building killbill-${VERSION} ($(git -C "$SRC" rev-parse HEAD))"
+
+      - name: Choose where Kill Bill libraries come from
+        id: deps
         env:
           CENTRAL_PASSWORD: ${{ secrets.CLOUDSMITH_CENTRAL_PASSWORD }}
           KILLBILL_REPO_PASSWORD: ${{ secrets.CLOUDSMITH_KILLBILL_MAVEN_REPO_PASSWORD }}
@@ -61,8 +168,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/maven"
           settings="$RUNNER_TEMP/maven/settings.xml"
           if [ -z "$CENTRAL_PASSWORD" ] || [ -z "$KILLBILL_REPO_PASSWORD" ]; then
-            echo "Cloudsmith secrets not set: building with Maven Central only."
+            echo "Cloudsmith secrets not set: Kill Bill libraries will be built from source."
             : > "$settings"
+            echo "mode=source" >> "$GITHUB_OUTPUT"
+            echo "build_contexts=kbdeps=$RUNNER_TEMP/kb-deps" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           cat > "$settings" <<EOF
@@ -108,6 +217,63 @@ jobs:
           </settings>
           EOF
           echo "Cloudsmith secrets found: Maven will use the Kill Bill repositories."
+          echo "mode=cloudsmith" >> "$GITHUB_OUTPUT"
+          echo "build_contexts=" >> "$GITHUB_OUTPUT"
+
+      # ---- Kill Bill libraries built from source (only when no Cloudsmith secrets) ----
+
+      - name: Resolve Kill Bill library versions
+        id: kbdeps
+        if: steps.deps.outputs.mode == 'source'
+        run: |
+          versions="$(bash "$SRC/docker/build-kb-deps.sh" resolve)"
+          echo "$versions"
+          key="kb-deps-$(printf '%s\n' "$versions" | cat - "$SRC/docker/build-kb-deps.sh" "$SRC/docker/kb-deps.lock" | sha256sum | cut -c1-16)"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Restore built Kill Bill libraries
+        id: kbdeps-cache
+        if: steps.deps.outputs.mode == 'source'
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kb-deps
+          key: ${{ steps.kbdeps.outputs.key }}
+
+      - name: Set up JDK 21
+        if: steps.deps.outputs.mode == 'source' && steps.kbdeps-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: temurin
+
+      - name: Set up Maven
+        if: steps.deps.outputs.mode == 'source' && steps.kbdeps-cache.outputs.cache-hit != 'true'
+        run: |
+          base="https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries"
+          curl -fsSLo "$RUNNER_TEMP/maven.tgz" "${base}/apache-maven-${MAVEN_VERSION}-bin.tar.gz"
+          echo "$(curl -fsSL "${base}/apache-maven-${MAVEN_VERSION}-bin.tar.gz.sha512" | cut -d' ' -f1)  $RUNNER_TEMP/maven.tgz" | sha512sum -c -
+          mkdir -p "$RUNNER_TEMP/apache-maven"
+          tar -xzf "$RUNNER_TEMP/maven.tgz" -C "$RUNNER_TEMP/apache-maven" --strip-components=1
+          echo "$RUNNER_TEMP/apache-maven/bin" >> "$GITHUB_PATH"
+
+      - name: Build Kill Bill libraries from source
+        if: steps.deps.outputs.mode == 'source' && steps.kbdeps-cache.outputs.cache-hit != 'true'
+        env:
+          OUT_DIR: ${{ runner.temp }}/kb-deps
+          WORK_DIR: ${{ runner.temp }}/kb-deps-work
+        run: |
+          mvn --version
+          bash "$SRC/docker/build-kb-deps.sh" build
+
+      # Saved right away, so a later failure (e.g. the smoke test) does not lose it
+      - name: Save built Kill Bill libraries
+        if: steps.deps.outputs.mode == 'source' && steps.kbdeps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/kb-deps
+          key: ${{ steps.kbdeps.outputs.key }}
+
+      # ---- Images ----
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -116,38 +282,39 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ steps.names.outputs.killbill }}
+          images: ${{ needs.release.outputs.killbill_image }}
           flavor: latest=false
           tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=sha,prefix=sha-
-            type=match,pattern=killbill-(.*),group=1
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/killbill-') }}
+            type=raw,value=${{ needs.release.outputs.version }}
+            type=raw,value=latest,enable=${{ needs.release.outputs.is_latest == 'true' }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.release.outputs.version }}
+            org.opencontainers.image.source=https://github.com/${{ env.KILLBILL_SOURCE }}
 
       - name: Image metadata (killbill-db)
         id: meta-db
         uses: docker/metadata-action@v5
         with:
-          images: ${{ steps.names.outputs.db }}
+          images: ${{ needs.release.outputs.db_image }}
           flavor: latest=false
           tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=sha,prefix=sha-
-            type=match,pattern=killbill-(.*),group=1
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/killbill-') }}
+            type=raw,value=${{ needs.release.outputs.version }}
+            type=raw,value=latest,enable=${{ needs.release.outputs.is_latest == 'true' }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.release.outputs.version }}
+            org.opencontainers.image.source=https://github.com/${{ env.KILLBILL_SOURCE }}
 
       # Build both images into the local Docker engine first, so they can be
       # tested before anything is pushed.
       - name: Build killbill image
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: docker/Dockerfile
+          context: ${{ env.SRC }}
+          file: ${{ env.SRC }}/docker/Dockerfile
           target: killbill
           load: true
           tags: killbill:ci
+          build-contexts: ${{ steps.deps.outputs.build_contexts }}
           secret-files: maven_settings=${{ runner.temp }}/maven/settings.xml
           cache-from: type=gha,scope=killbill
           cache-to: type=gha,scope=killbill,mode=max
@@ -155,11 +322,12 @@ jobs:
       - name: Build killbill-db image
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: docker/Dockerfile
+          context: ${{ env.SRC }}
+          file: ${{ env.SRC }}/docker/Dockerfile
           target: db
           load: true
           tags: killbill-db:ci
+          build-contexts: ${{ steps.deps.outputs.build_contexts }}
           secret-files: maven_settings=${{ runner.temp }}/maven/settings.xml
           cache-from: type=gha,scope=killbill
           cache-to: type=gha,scope=killbill-db,mode=max
@@ -177,13 +345,12 @@ jobs:
           for i in $(seq 1 180); do
             if curl -fsS --max-time 10 http://127.0.0.1:8080/1.0/healthcheck; then
               echo
-              echo "Kill Bill is healthy."
+              echo "Kill Bill ${VERSION} is healthy."
               exit 0
             fi
             sleep 2
           done
-          echo "Kill Bill did not become healthy. Logs:"
-          docker logs killbill | tail -n 300
+          echo "Kill Bill did not become healthy."
           exit 1
 
       - name: Container logs on failure
@@ -193,7 +360,7 @@ jobs:
           docker logs killbill 2>&1 | tail -n 300 || true
 
       - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
+        if: needs.release.outputs.push == 'true'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -203,37 +370,39 @@ jobs:
       # These reuse the layers built above, so they mostly just push.
       - name: Push killbill image
         id: push
-        if: github.event_name != 'pull_request'
+        if: needs.release.outputs.push == 'true'
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: docker/Dockerfile
+          context: ${{ env.SRC }}
+          file: ${{ env.SRC }}/docker/Dockerfile
           target: killbill
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-contexts: ${{ steps.deps.outputs.build_contexts }}
           secret-files: maven_settings=${{ runner.temp }}/maven/settings.xml
           cache-from: type=gha,scope=killbill
 
       - name: Push killbill-db image
-        if: github.event_name != 'pull_request'
+        if: needs.release.outputs.push == 'true'
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: docker/Dockerfile
+          context: ${{ env.SRC }}
+          file: ${{ env.SRC }}/docker/Dockerfile
           target: db
           push: true
           tags: ${{ steps.meta-db.outputs.tags }}
           labels: ${{ steps.meta-db.outputs.labels }}
+          build-contexts: ${{ steps.deps.outputs.build_contexts }}
           secret-files: maven_settings=${{ runner.temp }}/maven/settings.xml
           cache-from: |
             type=gha,scope=killbill
             type=gha,scope=killbill-db
 
       - name: Attest build provenance (killbill)
-        if: github.event_name != 'pull_request'
+        if: needs.release.outputs.push == 'true'
         uses: actions/attest-build-provenance@v2
         with:
-          subject-name: ${{ steps.names.outputs.killbill }}
+          subject-name: ${{ needs.release.outputs.killbill_image }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true

@@ -10,14 +10,23 @@
 #   docker build -f docker/Dockerfile -t killbill .
 #   docker build -f docker/Dockerfile --target db -t killbill-db .
 #
-# Maven credentials (optional): Kill Bill publishes recent dependencies only to
-# its authenticated Cloudsmith repositories. Pass a Maven settings.xml as a
-# BuildKit secret to use them:
-#   docker build -f docker/Dockerfile --secret id=maven_settings,src=settings.xml .
+# Kill Bill dependencies: recent Kill Bill libraries are not on Maven Central.
+# Provide them in one of two ways:
+#   1. Built from source (no credentials): run docker/build-kb-deps.sh build, then
+#        docker build -f docker/Dockerfile --build-context kbdeps=./kb-deps .
+#   2. From Kill Bill's Cloudsmith repositories: pass a Maven settings.xml as a secret
+#        docker build -f docker/Dockerfile --secret id=maven_settings,src=settings.xml .
 
 ARG JDK_IMAGE=eclipse-temurin:21-jdk-noble
 ARG TOMCAT_IMAGE=tomcat:11.0-jre21-temurin-noble
 ARG MARIADB_IMAGE=mariadb:10.11
+
+############################################################################
+# kbdeps: Kill Bill libraries built from source. Empty by default; replaced
+# with --build-context kbdeps=<folder containing repository/>.
+############################################################################
+FROM ${JDK_IMAGE} AS kbdeps
+RUN mkdir -p /repository
 
 ############################################################################
 # Build stage: compile profiles/killbill and the modules it depends on
@@ -35,6 +44,8 @@ RUN set -eux; \
     rm /tmp/maven.tgz; \
     ln -s /opt/maven/bin/mvn /usr/local/bin/mvn
 
+COPY --from=kbdeps /repository/ /opt/kb-deps/
+
 WORKDIR /src
 COPY . .
 
@@ -43,6 +54,7 @@ COPY . .
 RUN --mount=type=cache,target=/root/.m2/repository \
     --mount=type=secret,id=maven_settings,required=false \
     set -eux; \
+    if [ -d /opt/kb-deps/org ]; then cp -a /opt/kb-deps/. /root/.m2/repository/; fi; \
     settings=""; \
     if [ -s /run/secrets/maven_settings ]; then settings="-s /run/secrets/maven_settings"; fi; \
     mvn ${settings} --batch-mode --errors --no-transfer-progress \
