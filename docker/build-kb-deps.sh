@@ -54,8 +54,10 @@ LIBRARIES=(
   "client|killbill-client-java|killbill-client-java-|killbill-client.version|org.kill-bill.billing|killbill-client-java"
 )
 
-# Platform modules that killbill-base-plugin needs (first platform pass)
-PLATFORM_FOR_BASE_PLUGIN=":killbill-platform-osgi-api,:killbill-platform-osgi-bundles-lib-killbill,:killbill-platform-test"
+# Platform modules that killbill-base-plugin needs (first platform pass).
+# killbill-platform-test copies the two test bundles from their target/ folders while
+# it builds, so they must be part of the same pass.
+PLATFORM_FOR_BASE_PLUGIN=":killbill-platform-osgi-api,:killbill-platform-osgi-bundles-lib-killbill,:killbill-platform-osgi-bundles-test-beatrix,:killbill-platform-osgi-bundles-test-payment,:killbill-platform-test"
 
 log() { echo "[kb-deps] $*" >&2; }
 die() { echo "[kb-deps] ERROR: $*" >&2; exit 1; }
