@@ -358,16 +358,42 @@ jobs:
             sleep 2
           done
           docker run -d --name killbill --network kb -p 8080:8080 killbill:ci
+          healthy=false
           for i in $(seq 1 180); do
             if curl -fsS --max-time 10 http://127.0.0.1:8080/1.0/healthcheck; then
               echo
               echo "Kill Bill ${VERSION} is healthy."
-              exit 0
+              healthy=true
+              break
             fi
             sleep 2
           done
-          echo "Kill Bill did not become healthy."
-          exit 1
+          if [ "$healthy" != true ]; then
+            echo "Kill Bill did not become healthy."
+            exit 1
+          fi
+
+          echo "Logger bundle installed:"
+          docker exec killbill sh -c 'ls /var/lib/killbill/bundles/platform/killbill-platform-osgi-bundles-logger-*.jar'
+
+          # The access log must take the client IP from X-Forwarded-For (RemoteIpValve)
+          # and must not contain query strings.
+          curl -fsS -o /dev/null -H 'X-Forwarded-For: 203.0.113.7' \
+            'http://127.0.0.1:8080/1.0/healthcheck?querycheck=must-not-be-logged'
+          for i in $(seq 1 30); do
+            line="$(docker exec killbill sh -c 'cat /usr/local/tomcat/logs/localhost_access_log.*.txt' | grep '203.0.113.7' || true)"
+            [ -n "$line" ] && break
+            sleep 2
+          done
+          echo "Access log line: $line"
+          if [ -z "$line" ]; then
+            echo "The access log does not show the X-Forwarded-For client IP."
+            exit 1
+          fi
+          if echo "$line" | grep -q 'must-not-be-logged'; then
+            echo "The access log contains query strings."
+            exit 1
+          fi
 
       - name: Container logs on failure
         if: failure()

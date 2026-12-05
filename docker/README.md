@@ -83,6 +83,23 @@ The image reads `/var/lib/killbill/killbill.properties`; the default is
 
 Plugins are loaded from `/var/lib/killbill/bundles`. Mount a volume there to keep them.
 
+## Production settings built into the image
+
+These follow Kill Bill's deployment guide:
+
+| Setting | Detail |
+|---|---|
+| UTC | `TZ=UTC` and `-Duser.timezone=UTC` |
+| Entropy | `-Djava.security.egd=file:/dev/./urandom` |
+| JVM memory | `-XX:MaxRAMPercentage=75.0`: the heap is 75% of the container's memory limit. Set a memory limit on the container (2 GB or more). Override with `JAVA_OPTS=-Xmx…`. |
+| Behind a proxy | Tomcat's `RemoteIpValve` reads `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Port` from proxies on private networks (10/8, 172.16/12, 192.168/16, 127/8). With SSL terminated at the load balancer, Location headers then use `https` and the public host. If your proxy uses public IPs, set `internalProxies` on the valve. |
+| Access log | `logs/localhost_access_log.*.txt` records the path without query strings (`%m %U`), so card data passed as plugin properties is never logged. |
+| Logger bundle | `killbill-platform-osgi-bundles-logger` is installed in `bundles/platform`, so OSGi and plugin logs go through Kill Bill's logging. |
+
+If you mount a volume at `/var/lib/killbill/bundles`, a new named volume is filled with the
+image's `platform/` folder, but an existing volume or a bind mount hides it. In that case, copy
+the logger bundle into `<volume>/platform/` yourself, and update it when you upgrade Kill Bill.
+
 ## Running locally
 
 ```
@@ -100,7 +117,11 @@ public from its settings page.
 ## Before using in production
 
 - Use a managed database instead of `killbill-db`, and set your own credentials.
-- Run at least two instances behind a load balancer and a reverse proxy.
+- Replace the default `admin` / `password` user (`shiro.ini` in the WAR).
+- Run at least two instances behind a load balancer and a reverse proxy. Use
+  `/1.0/healthcheck` for the load balancer and don't expose Kill Bill directly.
 - Keep servers and the database on UTC.
 - Encrypt sensitive properties with Jasypt.
+- Monitor `bus_events` (should be nearly empty), `notifications` rows that are `AVAILABLE`
+  with an `effective_date` in the past, and payment transactions in `UNKNOWN` state.
 - See https://docs.killbill.io/latest/userguide_deployment.html.

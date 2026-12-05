@@ -75,7 +75,22 @@ RUN --mount=type=cache,target=/root/.m2/repository \
     war="$(find profiles/killbill/target -maxdepth 1 -name 'killbill-profiles-killbill-*.war' | sort | head -n1)"; \
     test -n "${war}"; \
     mkdir -p /out/ROOT; \
-    cd /out/ROOT && jar -xf "/src/${war}"
+    (cd /out/ROOT && jar -xf "/src/${war}"); \
+    # Kill Bill's logger bundle, at the same killbill-platform version as the WAR. It sends
+    # OSGi and plugin logs through Kill Bill's logging (see the deployment guide).
+    platform_jar="$(find /out/ROOT/WEB-INF/lib -name 'killbill-platform-osgi-[0-9]*.jar' | head -n1)"; \
+    test -n "${platform_jar}"; \
+    platform_version="$(basename "${platform_jar}" .jar | sed 's/^killbill-platform-osgi-//')"; \
+    cd /tmp; \
+    mvn ${settings} --batch-mode --errors --no-transfer-progress \
+        -Dmaven.repository.credentialScope=id \
+        -Daether.transport.http.retryHandler.count=10 \
+        -Daether.transport.http.retryHandler.interval=10000 \
+        -Daether.transport.http.retryHandler.serviceUnavailable=429,503 \
+        org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+        -Dartifact="org.kill-bill.billing:killbill-platform-osgi-bundles-logger:${platform_version}" \
+        -DoutputDirectory=/out/bundles/platform; \
+    ls -l /out/bundles/platform
 
 # Schema for the db target, generated the same way the repository's CI does
 RUN set -eux; \
@@ -115,17 +130,33 @@ ENV CATALINA_OPTS="-Dorg.killbill.server.properties=file:///var/lib/killbill/kil
     -Djava.security.egd=file:/dev/./urandom \
     -Duser.timezone=UTC \
     -Dfile.encoding=UTF-8 \
+    -XX:MaxRAMPercentage=75.0 \
     -XX:+ExitOnOutOfMemoryError"
 
+# Tomcat settings from Kill Bill's deployment guide:
+# - RemoteIpValve: behind a load balancer or proxy that terminates SSL, take the client IP,
+#   scheme and port from the X-Forwarded-* headers, so Location headers use https and the
+#   public host. Trusts private-network proxies only (Tomcat's default internalProxies).
+# - Access log without query strings (%U instead of %r), so card data passed as plugin
+#   properties is never written to disk, and with the client IP from X-Forwarded-For.
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends curl; \
     rm -rf /var/lib/apt/lists/*; \
     rm -rf "${CATALINA_HOME}/webapps" "${CATALINA_HOME}/webapps.dist"; \
     mkdir -p "${CATALINA_HOME}/webapps" "${KILLBILL_HOME}/bundles"; \
+    conf="${CATALINA_HOME}/conf/server.xml"; \
+    sed -i \
+        -e 's|^\(\s*\)<Valve className="org.apache.catalina.valves.AccessLogValve"|\1<Valve className="org.apache.catalina.valves.RemoteIpValve" remoteIpHeader="x-forwarded-for" protocolHeader="x-forwarded-proto" portHeader="x-forwarded-port" />\n\1<Valve className="org.apache.catalina.valves.AccessLogValve" requestAttributesEnabled="true"|' \
+        -e 's|pattern="%h %l %u %t &quot;%r&quot; %s %b"|pattern="%h %l %u %t \&quot;%m %U\&quot; %s %b %D"|' \
+        "${conf}"; \
+    grep -q 'className="org.apache.catalina.valves.RemoteIpValve"' "${conf}"; \
+    grep -q 'requestAttributesEnabled="true"' "${conf}"; \
+    grep -q 'pattern="%h %l %u %t &quot;%m %U&quot; %s %b %D"' "${conf}"; \
     useradd --system --uid 10001 --home-dir "${KILLBILL_HOME}" --shell /usr/sbin/nologin killbill
 
 COPY --from=build /out/ROOT ${CATALINA_HOME}/webapps/ROOT
+COPY --from=build /out/bundles/platform ${KILLBILL_HOME}/bundles/platform
 COPY docker/killbill.properties ${KILLBILL_HOME}/killbill.properties
 
 RUN chown -R killbill:killbill "${CATALINA_HOME}" "${KILLBILL_HOME}"
