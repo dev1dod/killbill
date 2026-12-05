@@ -43,9 +43,11 @@ on:
         type: boolean
         default: false
 
+# One build at a time across the whole repository: parallel builds download the same
+# thousands of files and get rate-limited (HTTP 429) by Maven Central. A newer run waits.
 concurrency:
-  group: docker-image-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: docker-image
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
@@ -169,7 +171,20 @@ jobs:
           settings="$RUNNER_TEMP/maven/settings.xml"
           if [ -z "$CENTRAL_PASSWORD" ] || [ -z "$KILLBILL_REPO_PASSWORD" ]; then
             echo "Cloudsmith secrets not set: Kill Bill libraries will be built from source."
-            : > "$settings"
+            # Download Maven Central artifacts from Google's official mirror: repo.maven.apache.org
+            # rate-limits GitHub's shared runner IPs (HTTP 429).
+            cat > "$settings" <<EOF
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <name>Google mirror of Maven Central</name>
+                <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
             echo "mode=source" >> "$GITHUB_OUTPUT"
             echo "build_contexts=kbdeps=$RUNNER_TEMP/kb-deps" >> "$GITHUB_OUTPUT"
             exit 0
@@ -261,6 +276,7 @@ jobs:
         env:
           OUT_DIR: ${{ runner.temp }}/kb-deps
           WORK_DIR: ${{ runner.temp }}/kb-deps-work
+          MAVEN_SETTINGS: ${{ runner.temp }}/maven/settings.xml
         run: |
           mvn --version
           bash "$SRC/docker/build-kb-deps.sh" build
