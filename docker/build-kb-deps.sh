@@ -14,6 +14,7 @@
 #                OUT_DIR/repository in the Maven repository layout.
 #   WORK_DIR     Scratch folder for clones and Maven downloads (default: a temporary folder)
 #   MVN          Maven command (default: mvn). Use Maven 3.10+ and Java 21.
+#   MAVEN_SETTINGS  Optional Maven settings.xml (e.g. to use a Maven Central mirror)
 #   GITHUB_BASE  Base URL of the repositories (default: https://github.com/killbill)
 #   CENTRAL_URL  Maven Central URL (default: https://repo1.maven.org/maven2)
 #
@@ -105,9 +106,18 @@ checkout_tag() {
 
 mvn_install() {
   local dir="$1"; shift
+  local settings=()
+  if [ -n "${MAVEN_SETTINGS:-}" ] && [ -s "${MAVEN_SETTINGS}" ]; then
+    settings=(-s "${MAVEN_SETTINGS}")
+  fi
+  # Retry longer when the repository rate-limits (HTTP 429) or is unavailable (503)
   "${MVN}" --batch-mode --errors --no-transfer-progress \
+    "${settings[@]}" \
     -f "${dir}/pom.xml" \
     -Dmaven.repo.local="${M2_REPO}" \
+    -Daether.transport.http.retryHandler.count=10 \
+    -Daether.transport.http.retryHandler.interval=10000 \
+    -Daether.transport.http.retryHandler.serviceUnavailable=429,503 \
     -DskipTests=true \
     -Dmaven.javadoc.skip=true \
     -Dmaven.source.skip=true \

@@ -59,6 +59,9 @@ RUN --mount=type=cache,target=/root/.m2/repository \
     if [ -s /run/secrets/maven_settings ]; then settings="-s /run/secrets/maven_settings"; fi; \
     mvn ${settings} --batch-mode --errors --no-transfer-progress \
         -Dmaven.repository.credentialScope=id \
+        -Daether.transport.http.retryHandler.count=10 \
+        -Daether.transport.http.retryHandler.interval=10000 \
+        -Daether.transport.http.retryHandler.serviceUnavailable=429,503 \
         -DskipTests=true \
         -Dcheck.skip-dependency=true \
         -Dcheck.skip-dependency-scope=true \
