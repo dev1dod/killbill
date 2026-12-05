@@ -12,8 +12,12 @@ name: docker-image
 #   tag killbill-X.Y.Z      -> :X.Y.Z, :latest
 #   pull request            -> built and tested, never pushed
 #
-# Optional secrets, needed only when dependencies are not on Maven Central:
-#   CLOUDSMITH_CENTRAL_PASSWORD, CLOUDSMITH_KILLBILL_MAVEN_REPO_PASSWORD
+# Kill Bill libraries (killbill-api, -commons, -platform, ...): recent versions are not
+# on Maven Central. They come from one of two places:
+#   - Kill Bill's Cloudsmith repositories, when both of these secrets are set:
+#       CLOUDSMITH_CENTRAL_PASSWORD, CLOUDSMITH_KILLBILL_MAVEN_REPO_PASSWORD
+#   - otherwise, built from their public GitHub source by docker/build-kb-deps.sh.
+#     The result is cached, so only the first build for a set of versions is slow.
 
 on:
   push:
@@ -30,11 +34,13 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
+  # Same Maven version as the repository's CI (ci.yml)
+  MAVEN_VERSION: '3.10.0'
 
 jobs:
   image:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: write
@@ -53,7 +59,8 @@ jobs:
           echo "killbill=${REGISTRY}/${owner}/killbill" >> "$GITHUB_OUTPUT"
           echo "db=${REGISTRY}/${owner}/killbill-db" >> "$GITHUB_OUTPUT"
 
-      - name: Create Maven settings for Cloudsmith (if secrets are set)
+      - name: Choose where Kill Bill libraries come from
+        id: deps
         env:
           CENTRAL_PASSWORD: ${{ secrets.CLOUDSMITH_CENTRAL_PASSWORD }}
           KILLBILL_REPO_PASSWORD: ${{ secrets.CLOUDSMITH_KILLBILL_MAVEN_REPO_PASSWORD }}
@@ -61,8 +68,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/maven"
           settings="$RUNNER_TEMP/maven/settings.xml"
           if [ -z "$CENTRAL_PASSWORD" ] || [ -z "$KILLBILL_REPO_PASSWORD" ]; then
-            echo "Cloudsmith secrets not set: building with Maven Central only."
+            echo "Cloudsmith secrets not set: Kill Bill libraries will be built from source."
             : > "$settings"
+            echo "mode=source" >> "$GITHUB_OUTPUT"
+            echo "build_contexts=kbdeps=$RUNNER_TEMP/kb-deps" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           cat > "$settings" <<EOF
@@ -108,6 +117,63 @@ jobs:
           </settings>
           EOF
           echo "Cloudsmith secrets found: Maven will use the Kill Bill repositories."
+          echo "mode=cloudsmith" >> "$GITHUB_OUTPUT"
+          echo "build_contexts=" >> "$GITHUB_OUTPUT"
+
+      # ---- Kill Bill libraries built from source (only when no Cloudsmith secrets) ----
+
+      - name: Resolve Kill Bill library versions
+        id: kbdeps
+        if: steps.deps.outputs.mode == 'source'
+        run: |
+          versions="$(bash docker/build-kb-deps.sh resolve)"
+          echo "$versions"
+          key="kb-deps-$(printf '%s\n' "$versions" | cat - docker/build-kb-deps.sh docker/kb-deps.lock | sha256sum | cut -c1-16)"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Restore built Kill Bill libraries
+        id: kbdeps-cache
+        if: steps.deps.outputs.mode == 'source'
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kb-deps
+          key: ${{ steps.kbdeps.outputs.key }}
+
+      - name: Set up JDK 21
+        if: steps.deps.outputs.mode == 'source' && steps.kbdeps-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: temurin
+
+      - name: Set up Maven
+        if: steps.deps.outputs.mode == 'source' && steps.kbdeps-cache.outputs.cache-hit != 'true'
+        run: |
+          base="https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries"
+          curl -fsSLo "$RUNNER_TEMP/maven.tgz" "${base}/apache-maven-${MAVEN_VERSION}-bin.tar.gz"
+          echo "$(curl -fsSL "${base}/apache-maven-${MAVEN_VERSION}-bin.tar.gz.sha512" | cut -d' ' -f1)  $RUNNER_TEMP/maven.tgz" | sha512sum -c -
+          mkdir -p "$RUNNER_TEMP/apache-maven"
+          tar -xzf "$RUNNER_TEMP/maven.tgz" -C "$RUNNER_TEMP/apache-maven" --strip-components=1
+          echo "$RUNNER_TEMP/apache-maven/bin" >> "$GITHUB_PATH"
+
+      - name: Build Kill Bill libraries from source
+        if: steps.deps.outputs.mode == 'source' && steps.kbdeps-cache.outputs.cache-hit != 'true'
+        env:
+          OUT_DIR: ${{ runner.temp }}/kb-deps
+          WORK_DIR: ${{ runner.temp }}/kb-deps-work
+        run: |
+          mvn --version
+          bash docker/build-kb-deps.sh build
+
+      # Saved right away, so a later failure (e.g. the smoke test) does not lose it
+      - name: Save built Kill Bill libraries
+        if: steps.deps.outputs.mode == 'source' && steps.kbdeps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/kb-deps
+          key: ${{ steps.kbdeps.outputs.key }}
+
+      # ---- Images ----
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -148,6 +214,7 @@ jobs:
           target: killbill
           load: true
           tags: killbill:ci
+          build-contexts: ${{ steps.deps.outputs.build_contexts }}
           secret-files: maven_settings=${{ runner.temp }}/maven/settings.xml
           cache-from: type=gha,scope=killbill
           cache-to: type=gha,scope=killbill,mode=max
@@ -160,6 +227,7 @@ jobs:
           target: db
           load: true
           tags: killbill-db:ci
+          build-contexts: ${{ steps.deps.outputs.build_contexts }}
           secret-files: maven_settings=${{ runner.temp }}/maven/settings.xml
           cache-from: type=gha,scope=killbill
           cache-to: type=gha,scope=killbill-db,mode=max
@@ -182,8 +250,7 @@ jobs:
             fi
             sleep 2
           done
-          echo "Kill Bill did not become healthy. Logs:"
-          docker logs killbill | tail -n 300
+          echo "Kill Bill did not become healthy."
           exit 1
 
       - name: Container logs on failure
@@ -212,6 +279,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-contexts: ${{ steps.deps.outputs.build_contexts }}
           secret-files: maven_settings=${{ runner.temp }}/maven/settings.xml
           cache-from: type=gha,scope=killbill
 
@@ -225,6 +293,7 @@ jobs:
           push: true
           tags: ${{ steps.meta-db.outputs.tags }}
           labels: ${{ steps.meta-db.outputs.labels }}
+          build-contexts: ${{ steps.deps.outputs.build_contexts }}
           secret-files: maven_settings=${{ runner.temp }}/maven/settings.xml
           cache-from: |
             type=gha,scope=killbill

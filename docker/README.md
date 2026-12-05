@@ -21,17 +21,47 @@ Registry.
 Each run starts the image against the `killbill-db` image and waits for
 `/1.0/healthcheck` to answer before pushing anything.
 
-## Maven dependencies
+## Kill Bill libraries
 
-Recent Kill Bill dependencies, including the parent POM `killbill-oss-parent`, are published
-only to Kill Bill's authenticated Cloudsmith repositories, not to Maven Central. To build such a
-version, add these repository secrets (Settings > Secrets and variables > Actions):
+Since Kill Bill 0.25.5, the parent POM `killbill-oss-parent` and the Kill Bill libraries it pins
+(`killbill-api`, `killbill-plugin-api`, `killbill-commons`, `killbill-platform`,
+`killbill-base-plugin`, `killbill-client-java`) are published only to Kill Bill's private
+Cloudsmith repositories, not to Maven Central. Third-party libraries still come from Maven Central.
+The workflow gets the Kill Bill libraries in one of two ways.
+
+**Built from source (default, no credentials).** `docker/build-kb-deps.sh`:
+
+1. reads the `killbill-oss-parent` version from `pom.xml`, and the library versions it pins;
+2. skips any library that Maven Central already has;
+3. clones each other library from `github.com/killbill` at its release tag, and checks the tag's
+   commit against `docker/kb-deps.lock`, so a moved tag fails the build;
+4. points each library's parent POM at the same `killbill-oss-parent` version, so every library
+   compiles against the versions Kill Bill itself uses;
+5. builds them in dependency order. `killbill-platform` is built in two passes around
+   `killbill-base-plugin`, because the two depend on each other.
+
+The result is stored in the GitHub Actions cache, keyed by the versions. The first run for a set
+of versions takes much longer; later runs restore the cache in seconds.
+
+When you sync this fork and the parent version changes, the script picks up the new versions
+automatically. Add the new tags to `docker/kb-deps.lock`: the build log prints the lines to add.
+The build fails if the parent pins a `-SNAPSHOT` version, because there is no tag to build.
+
+Limitations: the libraries' own tests are skipped, and the result is not byte-for-byte identical
+to Kill Bill's binaries. Plugins and Kaui are not built.
+
+**From Cloudsmith (if you have access).** Add these repository secrets (Settings > Secrets and
+variables > Actions) and the workflow downloads Kill Bill's binaries instead of building them:
 
 - `CLOUDSMITH_CENTRAL_PASSWORD`
 - `CLOUDSMITH_KILLBILL_MAVEN_REPO_PASSWORD`
 
-Without them, the workflow uses Maven Central only, which works for versions whose
-dependencies are all published there.
+To build the image yourself without Cloudsmith:
+
+```
+docker/build-kb-deps.sh build      # needs Java 21, Maven 3.10+, git, curl
+docker build -f docker/Dockerfile --build-context kbdeps=./kb-deps -t killbill .
+```
 
 ## Configuration
 

@@ -1,0 +1,13 @@
+# Expected commit for each library release tag that docker/build-kb-deps.sh builds.
+# The build fails if a tag on GitHub points to a different commit (for example,
+# if a tag was moved upstream). A tag that is not listed here is built with a
+# warning, and the script prints the line to add.
+#
+# Format: <repository> <tag> <commit sha>
+killbill-oss-parent killbill-oss-parent-0.147.36 a4a6d5b9799452aed7799a9bbf143a8e1ea19d8a
+killbill-api killbill-api-0.55.4 6d7cb4f42ab526e07aa4118191a41075196d1ef9
+killbill-plugin-api killbill-plugin-api-0.28.3 01262bd6aa21386182de987f8925ecaa5da74bfb
+killbill-commons killbill-commons-0.27.4 5ca6f585a69cd0ddad445836518cc0375dbf6c3a
+killbill-platform killbill-platform-0.42.4 5f05d2503a9d8b44ab0f2dcd0ed39d143a2e85c4
+killbill-plugin-framework-java killbill-base-plugin-5.2.3 165b9f57ac7335bf197748183dd6b38203a53e21
+killbill-client-java killbill-client-java-1.5.5 163e1692ffb8add23a6e1cbad1418401540bf4bc
