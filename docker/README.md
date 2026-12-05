@@ -1,25 +1,34 @@
 # Kill Bill Docker image
 
-The `docker-image` GitHub Actions workflow (`.github/workflows/docker-image.yml`) builds the
-Kill Bill server (`profiles/killbill`) from this repository and pushes it to GitHub Container
-Registry.
+The `docker-image` GitHub Actions workflow (`.github/workflows/docker-image.yml`) builds a
+Kill Bill **release** (`profiles/killbill`) and pushes it to GitHub Container Registry.
+
+The Kill Bill code comes from the official release tag (`killbill-X.Y.Z`) in
+`github.com/killbill/killbill`, not from this repository's `master`. This repository only
+provides the pipeline: the workflow checks out the release tag and copies `docker/` into it.
+By default it builds the latest release.
 
 | Image | Contents |
 |---|---|
 | `ghcr.io/<owner>/killbill` | Tomcat 11 on Java 21 running the Kill Bill WAR |
 | `ghcr.io/<owner>/killbill-db` | MariaDB 10.11 with the Kill Bill and Kaui schemas preloaded. For development and CI only. |
 
+Tags: `:X.Y.Z` for the release, plus `:latest` when it is the newest release.
+
 ## When the workflow runs
 
 | Event | Result |
 |---|---|
-| Push to `master` | Builds, tests, and pushes `:master` and `:sha-<short>` |
-| Tag `killbill-X.Y.Z` | Builds, tests, and pushes `:X.Y.Z` and `:latest` |
-| Pull request | Builds and tests only. Nothing is pushed. |
-| Manual run (Actions tab) | Same as a push for the selected branch |
+| Daily schedule | If a new Kill Bill release is out and not published yet, builds, tests, and pushes it |
+| Manual run (Actions tab > docker-image > Run workflow) | Builds, tests, and pushes the version you enter, or the latest release if empty. Skips a version that is already published unless you tick **force**. |
+| Push to `master` | Rebuilds and pushes the latest release, because the pipeline changed |
+| Pull request | Builds and tests the latest release. Nothing is pushed. |
 
 Each run starts the image against the `killbill-db` image and waits for
 `/1.0/healthcheck` to answer before pushing anything.
+
+The Dockerfile targets Tomcat 11 and Jakarta EE, so it supports Kill Bill 0.25 and later.
+Kill Bill 0.24 and earlier use `javax` and need Tomcat 9, so they will not start with it.
 
 ## Kill Bill libraries
 
@@ -77,8 +86,8 @@ Plugins are loaded from `/var/lib/killbill/bundles`. Mount a volume there to kee
 ## Running locally
 
 ```
-KILLBILL_IMAGE=ghcr.io/<owner>/killbill:master \
-KILLBILL_DB_IMAGE=ghcr.io/<owner>/killbill-db:master \
+KILLBILL_IMAGE=ghcr.io/<owner>/killbill:0.25.7 \
+KILLBILL_DB_IMAGE=ghcr.io/<owner>/killbill-db:0.25.7 \
 docker compose -f docker/docker-compose.yml up
 ```
 

@@ -2,8 +2,8 @@
 #
 # Uses the images published by the docker-image workflow. Set KILLBILL_IMAGE and
 # KILLBILL_DB_IMAGE to your registry path, e.g.:
-#   KILLBILL_IMAGE=ghcr.io/<owner>/killbill:master \
-#   KILLBILL_DB_IMAGE=ghcr.io/<owner>/killbill-db:master \
+#   KILLBILL_IMAGE=ghcr.io/<owner>/killbill:0.25.7 \
+#   KILLBILL_DB_IMAGE=ghcr.io/<owner>/killbill-db:0.25.7 \
 #   docker compose -f docker/docker-compose.yml up
 #
 # Credentials here are for local development only.
@@ -11,7 +11,7 @@ name: killbill
 
 services:
   db:
-    image: ${KILLBILL_DB_IMAGE:-ghcr.io/OWNER/killbill-db:master}
+    image: ${KILLBILL_DB_IMAGE:-ghcr.io/OWNER/killbill-db:latest}
     environment:
       MARIADB_ROOT_PASSWORD: killbill
     volumes:
@@ -23,7 +23,7 @@ services:
       retries: 20
 
   killbill:
-    image: ${KILLBILL_IMAGE:-ghcr.io/OWNER/killbill:master}
+    image: ${KILLBILL_IMAGE:-ghcr.io/OWNER/killbill:latest}
     depends_on:
       db:
         condition: service_healthy
